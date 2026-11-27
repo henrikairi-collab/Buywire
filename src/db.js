@@ -84,7 +84,8 @@ CREATE TABLE IF NOT EXISTS lotteries (
   draw_message_id INTEGER,
   draw_started_at INTEGER,
   media_type TEXT,
-  media_file_id TEXT
+  media_file_id TEXT,
+  target_mcap REAL
 );
 CREATE TABLE IF NOT EXISTS lottery_wallets (
   lottery_id INTEGER NOT NULL,
@@ -123,9 +124,13 @@ export function openDatabase(filePath) {
     db.exec("ALTER TABLE competitors ADD COLUMN usd_cents TEXT NOT NULL DEFAULT '0'");
   }
   const lotteryCols = db.prepare("PRAGMA table_info(lotteries)").all();
-  for (const name of ["media_type", "media_file_id"]) {
+  for (const [name, type] of [
+    ["media_type", "TEXT"],
+    ["media_file_id", "TEXT"],
+    ["target_mcap", "REAL"],
+  ]) {
     if (!lotteryCols.some((col) => col.name === name)) {
-      db.exec(`ALTER TABLE lotteries ADD COLUMN ${name} TEXT`);
+      db.exec(`ALTER TABLE lotteries ADD COLUMN ${name} ${type}`);
     }
   }
 
@@ -349,8 +354,8 @@ export function openDatabase(filePath) {
     createLottery(row) {
       const result = db
         .prepare(
-          `INSERT INTO lotteries(ticket_usd, tiers_json, duration_days, prize_text, decimals, started_at, ends_at, status, media_type, media_file_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+          `INSERT INTO lotteries(ticket_usd, tiers_json, duration_days, prize_text, decimals, started_at, ends_at, status, media_type, media_file_id, target_mcap)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
         )
         .run(
           row.ticketUsd,
@@ -362,6 +367,7 @@ export function openDatabase(filePath) {
           row.endsAt,
           row.mediaType || null,
           row.mediaFileId || null,
+          row.targetMcap > 0 ? row.targetMcap : null,
         );
       return Number(result.lastInsertRowid);
     },

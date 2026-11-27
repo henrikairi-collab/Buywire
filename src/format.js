@@ -123,6 +123,20 @@ export function formatTimestamp(unixSeconds) {
   return d.toISOString().replace("T", " ").slice(0, 19) + " UTC";
 }
 
+export function whaleLine(rows, minUsd) {
+  const min = Number(minUsd);
+  if (!(min > 0)) return "";
+  const hits = (Array.isArray(rows) ? rows : [])
+    .filter((row) => Number(row?.usd) + 1e-9 >= min)
+    .sort((a, b) => Number(b.usd) - Number(a.usd))
+    .slice(0, 6);
+  if (!hits.length) return "";
+  const list = hits
+    .map((row) => `${formatUsd(Number(row.usd))} (${String(row.symbol || "TOKEN").slice(0, 16)})`)
+    .join(", ");
+  return `🐳 <b>WHALE ALERT</b> 🐳\nThis wallet holds ${escapeHtml(list)}`;
+}
+
 export function escapeHtml(value) {
   return String(value)
     .replace(/&/g, "&amp;")

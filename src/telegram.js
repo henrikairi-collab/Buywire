@@ -159,7 +159,14 @@ export function createTelegram(ctx) {
       `Alert chat: ${chat ? `<code>${escapeHtml(chat)}</code>` : "not set — add the bot to the group and send /setchat"}`,
       `Mint: <code>${escapeHtml(mint)}</code>`,
       `Symbol: ${escapeHtml(symbol)}`,
+      whaleText(),
     ].join("\n");
+  }
+
+  function whaleText() {
+    if (ctx.db.getSetting("whale_on") !== "1") return "Whale alert: off";
+    const min = ctx.db.getSetting("whale_usd") || "2000";
+    return `Whale alert: $${escapeHtml(min)}+ in one coin`;
   }
 
   function settingsKeyboard() {
@@ -183,6 +190,10 @@ export function createTelegram(ctx) {
       [
         { text: "Buy link", callback_data: "s:buy" },
         { text: "Chart link", callback_data: "s:chart" },
+      ],
+      [
+        { text: "Whale alerts", callback_data: "s:whale" },
+        { text: "Whale size", callback_data: "s:whalesize" },
       ],
       [{ text: "Add operator", callback_data: "s:ops" }],
       [{ text: "Back", callback_data: "m:home" }],
@@ -278,15 +289,21 @@ export function createTelegram(ctx) {
 
   function lotteryConfirmText(draft) {
     const card = draft.mediaType ? draft.mediaType : "none";
+    const ending = draft.targetMcap
+      ? `Target: $${escapeHtml(formatUiString(draft.targetMcap))} market cap`
+      : `Length: ${draft.durationDays} day(s)`;
+    const rule = draft.targetMcap
+      ? "Any sell burns that wallet's tickets until the market cap target is reached."
+      : "Only buys after the start count. Any sell burns that wallet's tickets. A buy competition keeps running.";
     return [
       "<b>Start this lottery?</b>",
       `Ticket: $${escapeHtml(String(draft.ticketUsd))}`,
-      `Length: ${draft.durationDays} day(s)`,
+      ending,
       `Prize: ${escapeHtml(draft.prize)}`,
       lotteryTierPreview(draft.ticketUsd, draft.tiers || []),
       `Card: ${escapeHtml(card)}`,
       "",
-      "Only buys after the start count. Any sell burns that wallet's tickets. A buy competition keeps running.",
+      rule,
     ].join("\n");
   }
 
@@ -495,6 +512,20 @@ export function createTelegram(ctx) {
       ctx.db.setSession(fromId, "charturl");
       return show(update, "Send the chart link, starting with https://. It becomes the Chart button on buy alerts. Send <code>off</code> to remove it.", keyboard([[{ text: "Back", callback_data: "m:set" }]]));
     }
+    if (data === "s:whale") {
+      const on = ctx.db.getSetting("whale_on") === "1";
+      ctx.db.setSetting("whale_on", on ? "0" : "1");
+      if (!ctx.db.getSetting("whale_usd")) ctx.db.setSetting("whale_usd", "2000");
+      return show(update, settingsText(), settingsKeyboard());
+    }
+    if (data === "s:whalesize") {
+      ctx.db.setSession(fromId, "whale_usd", {});
+      return show(
+        update,
+        "Whale line shows when one coin in that wallet is worth at least this many dollars. Example: <code>2000</code>.",
+        keyboard([[{ text: "Back", callback_data: "m:set" }]]),
+      );
+    }
     if (data === "s:buy") {
       ctx.db.setSession(fromId, "buyurl");
       return show(update, "Send the buy link, starting with https://. It becomes the Buy button on buy alerts. Send <code>off</code> to remove it.", keyboard([[{ text: "Back", callback_data: "m:set" }]]));
@@ -619,8 +650,16 @@ export function createTelegram(ctx) {
         ctx.db.setSession(fromId, "lot_days", session.data || {});
         return show(update, "How many days should the lottery run? Example: <code>12</code> or <code>0.5</code>.", keyboard([[{ text: "Back", callback_data: "m:lot" }]]));
       }
+      if (data === "ld:mcap") {
+        ctx.db.setSession(fromId, "lot_mcap", session.data || {});
+        return show(
+          update,
+          "Market cap target for this token. Example: <code>200000</code> draws when market cap reaches $200,000. Any sell burns tickets until then.",
+          keyboard([[{ text: "Back", callback_data: "m:lot" }]]),
+        );
+      }
       const days = Number(data.slice(3));
-      const draft = { ...(session.data || {}), durationDays: days, tiers: [] };
+      const draft = { ...(session.data || {}), durationDays: days, targetMcap: "", tiers: [] };
       ctx.db.setSession(fromId, "lot_tiers", draft);
       return show(update, lotteryTierPrompt(draft), keyboard([[{ text: "No bonus tiers", callback_data: "l:notiers" }]]));
     }
@@ -646,6 +685,7 @@ export function createTelegram(ctx) {
           tiers: draft.tiers || [],
           mediaType: draft.mediaType || "",
           mediaFileId: draft.mediaFileId || "",
+          targetMcap: draft.targetMcap || "",
         });
         ctx.db.clearSession(fromId);
         const still = ctx.db.activeCompetition();
@@ -667,7 +707,7 @@ export function createTelegram(ctx) {
 
   function lotteryTierPrompt(draft) {
     return [
-      `Ticket is $${draft.ticketUsd}. ${draft.durationDays} day(s).`,
+      `Ticket is $${draft.ticketUsd}. ${draft.targetMcap ? `Target $${formatUiString(draft.targetMcap)} market cap.` : `${draft.durationDays} day(s).`}`,
       "",
       "Bonus tiers stack on top of the base tickets. Highest match wins.",
       "Send <code>100 1</code> if a $100 buy should get its 4 base tickets plus 1 bonus.",
@@ -912,6 +952,18 @@ export function createTelegram(ctx) {
       await sendText(chat.id, `Operator ${text} added.`, settingsKeyboard());
       return;
     }
+    if (session.state === "whale_usd") {
+      const amount = parseUsd(text);
+      if (!amount || Number(amount) <= 0) {
+        await sendText(chat.id, "Send a dollar amount like <code>2000</code>.");
+        return;
+      }
+      ctx.db.setSetting("whale_usd", amount);
+      ctx.db.setSetting("whale_on", "1");
+      ctx.db.clearSession(fromId);
+      await sendText(chat.id, settingsText(), settingsKeyboard());
+      return;
+    }
     if (session.state === "lot_price") {
       const price = parseUsd(text);
       if (!price || Number(price) <= 0) {
@@ -921,7 +973,7 @@ export function createTelegram(ctx) {
       ctx.db.setSession(fromId, "lot_duration", { ticketUsd: price });
       await sendText(
         chat.id,
-        "How long does the lottery run? Everyone shares this countdown.",
+        "How should the lottery end? A countdown, or when market cap hits a target.",
         keyboard([
           [
             { text: "1 day", callback_data: "ld:1" },
@@ -932,7 +984,10 @@ export function createTelegram(ctx) {
             { text: "15 days", callback_data: "ld:15" },
             { text: "30 days", callback_data: "ld:30" },
           ],
-          [{ text: "Custom days", callback_data: "ld:custom" }],
+          [
+            { text: "Custom days", callback_data: "ld:custom" },
+            { text: "Market cap", callback_data: "ld:mcap" },
+          ],
         ]),
       );
       return;
@@ -943,7 +998,18 @@ export function createTelegram(ctx) {
         await sendText(chat.id, "Send a positive number of days, up to 3650.");
         return;
       }
-      const draft = { ...(session.data || {}), durationDays: days, tiers: [] };
+      const draft = { ...(session.data || {}), durationDays: days, targetMcap: "", tiers: [] };
+      ctx.db.setSession(fromId, "lot_tiers", draft);
+      await sendText(chat.id, lotteryTierPrompt(draft), keyboard([[{ text: "No bonus tiers", callback_data: "l:notiers" }]]));
+      return;
+    }
+    if (session.state === "lot_mcap") {
+      const amount = parseUsd(text);
+      if (!amount || Number(amount) <= 0) {
+        await sendText(chat.id, "Send a market cap like <code>200000</code>.");
+        return;
+      }
+      const draft = { ...(session.data || {}), targetMcap: amount, durationDays: 0, tiers: [] };
       ctx.db.setSession(fromId, "lot_tiers", draft);
       await sendText(chat.id, lotteryTierPrompt(draft), keyboard([[{ text: "No bonus tiers", callback_data: "l:notiers" }]]));
       return;

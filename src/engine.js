@@ -15,6 +15,7 @@ import {
   formatUsd,
   shortAddress,
   uiStringToRaw,
+  whaleLine,
 } from "./format.js";
 
 const DEFAULT_TIERS = [
@@ -35,6 +36,7 @@ function sleep(ms) {
 export function createEngine(ctx) {
   const chain = createChain(ctx.config, ctx.log);
   const prices = createPrices(ctx.log);
+  const holdingCache = new Map();
   const status = ctx.status;
   let running = false;
   let socket = null;
@@ -108,7 +110,23 @@ export function createEngine(ctx) {
     });
   }
 
-  async function renderAlert(buy, usd, holdingUi) {
+  async function holdingsFor(wallet) {
+    const hit = holdingCache.get(wallet);
+    if (hit && Date.now() - hit.at < 60_000) return hit.rows;
+    const rows = await chain.walletHoldings(wallet);
+    const missing = rows.filter((row) => !(row.usd > 0) && row.ui > 0 && row.mint).slice(0, 8);
+    await Promise.all(
+      missing.map(async (row) => {
+        const quote = row.symbol === "SOL" ? await prices.sol() : await prices.token(row.mint);
+        if (quote?.usd) row.usd = row.ui * quote.usd;
+        if (quote?.symbol && (!row.symbol || row.symbol === "TOKEN")) row.symbol = quote.symbol;
+      }),
+    );
+    holdingCache.set(wallet, { at: Date.now(), rows });
+    return rows;
+  }
+
+  async function renderAlert(buy, usd, holdingUi, marketCap, whale) {
     const bar = emojiBar(usd, tiers(), ctx.db.getSetting("emoji_mode") || "tiers", ctx.db.getSetting("custom_emoji") || "");
     const amount = Number.isFinite(buy.amountUi) ? formatTokenUi(buy.amountUi) : formatRaw(buy.amountRaw, buy.decimals || decimals() || 0);
     const walletUrl = `https://solscan.io/account/${buy.wallet}`;
@@ -121,12 +139,10 @@ export function createEngine(ctx) {
       `👤 <a href="${walletUrl}">${escapeHtml(shortAddress(buy.wallet))}</a>`,
     ];
     if (holdingUi != null) lines.push(`💼 <b>${escapeHtml(formatTokenUi(holdingUi))}</b> held now`);
-    lines.push(
-      `🏪 ${escapeHtml(buy.dex || "DEX")}`,
-      `🕒 ${escapeHtml(formatTimestamp(buy.timestamp))}`,
-      "",
-      `🔗 <a href="${txUrl}">View transaction</a>`,
-    );
+    lines.push(`🏪 ${escapeHtml(buy.dex || "DEX")}`, `🕒 ${escapeHtml(formatTimestamp(buy.timestamp))}`);
+    if (marketCap > 0) lines.push(`📈 MC <b>${escapeHtml(formatUsd(marketCap))}</b>`);
+    lines.push("", `🔗 <a href="${txUrl}">View transaction</a>`);
+    if (whale) lines.push("", whale);
     return lines.join("\n");
   }
 
@@ -319,7 +335,23 @@ export function createEngine(ctx) {
     } catch (err) {
       ctx.log.warn("holding balance failed", { wallet: buy.wallet, err });
     }
-    const text = await renderAlert(buy, usd, holdingUi);
+    let marketCap = null;
+    try {
+      const token = await prices.token(mint());
+      marketCap = token.marketCap;
+    } catch (err) {
+      ctx.log.warn("market cap failed", { err });
+    }
+    let whale = "";
+    if (ctx.db.getSetting("whale_on") === "1") {
+      const min = Number(ctx.db.getSetting("whale_usd") || "2000");
+      try {
+        whale = whaleLine(await holdingsFor(buy.wallet), min);
+      } catch (err) {
+        ctx.log.warn("whale lookup failed", { wallet: buy.wallet, err });
+      }
+    }
+    const text = await renderAlert(buy, usd, holdingUi, marketCap, whale);
     try {
       const message = await ctx.telegram.sendAlert(chatId, text);
       ctx.db.recordAlert({
@@ -884,6 +916,7 @@ export function createEngine(ctx) {
   }
 
   let lotteryBusy = false;
+  let mcapCheckedAt = 0;
   let lotteryEditAt = 0;
 
   function lotteryTiers(lot) {
@@ -917,6 +950,26 @@ export function createEngine(ctx) {
 
   function renderLotteryCard(lot) {
     const tiers = lotteryTiers(lot);
+    const target = Number(lot.target_mcap);
+    const tierLine = tiers.length ? tiers.map((tier) => `$${tier.min}+ bonus +${tier.bonus}`).join("\n") : "";
+    if (target > 0) {
+      const lines = [
+        "🎰 <b>TRENCH LOTTERY</b>",
+        "",
+        `Ticket: <b>$${escapeHtml(String(lot.ticket_usd))}</b>`,
+        `Target: <b>${escapeHtml(formatUsd(target))}</b> market cap`,
+      ];
+      if (tierLine) lines.push(tierLine);
+      lines.push(
+        `Prize: <b>${escapeHtml(lot.prize_text)}</b>`,
+        "",
+        "Buys after this message earn one ticket per ticket price.",
+        "Any sell burns every ticket until the target is reached.",
+        "",
+        "/lotterylb",
+      );
+      return lines.join("\n");
+    }
     const lines = [
       "🎰 <b>TRENCH LOTTERY</b>",
       "",
@@ -929,35 +982,37 @@ export function createEngine(ctx) {
       "",
       "/lotterylb",
     ];
-    if (tiers.length) {
-      lines.splice(4, 0, tiers.map((tier) => `$${tier.min}+ bonus +${tier.bonus}`).join("\n"));
-    }
+    if (tierLine) lines.splice(4, 0, tierLine);
     return lines.join("\n");
   }
 
-  async function startLottery({ ticketUsd, durationDays, prize, tiers, mediaType, mediaFileId }) {
+  async function startLottery({ ticketUsd, durationDays, prize, tiers, mediaType, mediaFileId, targetMcap }) {
     if (ctx.db.liveLottery()) throw new Error("A Trench Lottery is already running.");
     await ensureMeta();
     const dec = decimals();
     if (dec == null) throw new Error("Token decimals are not loaded yet. Set the mint and try again in a few seconds.");
     const price = Number(ticketUsd);
     if (!(price > 0)) throw new Error("Ticket price must be greater than zero.");
+    const target = Number(targetMcap);
+    const timed = !(target > 0);
+    if (timed && !(Number(durationDays) > 0)) throw new Error("Pick a duration or a market cap target.");
     const startedAt = Date.now();
-    const endsAt = startedAt + Math.round(Number(durationDays) * 86_400_000);
+    const endsAt = timed ? startedAt + Math.round(Number(durationDays) * 86_400_000) : 0;
     const id = ctx.db.createLottery({
       ticketUsd: price,
       tiersJson: JSON.stringify(tiers || []),
-      durationDays,
+      durationDays: timed ? durationDays : 0,
       prizeText: prize,
       decimals: dec,
       startedAt,
       endsAt,
       mediaType: mediaType || "",
       mediaFileId: mediaFileId || "",
+      targetMcap: timed ? 0 : target,
     });
     const lot = ctx.db.lottery(id);
     await postToGroup(renderLotteryCard(lot), { type: lot.media_type, fileId: lot.media_file_id });
-    ctx.log.info("lottery started", { id, ticketUsd: price, durationDays });
+    ctx.log.info("lottery started", { id, ticketUsd: price, durationDays, targetMcap: target || 0 });
     return lot;
   }
 
@@ -1046,7 +1101,18 @@ export function createEngine(ctx) {
         return;
       }
       const active = ctx.db.activeLottery();
-      if (active && active.ends_at <= Date.now()) await beginDraw(active);
+      if (!active) return;
+      if (Number(active.target_mcap) > 0) {
+        if (Date.now() - mcapCheckedAt < 20_000) return;
+        mcapCheckedAt = Date.now();
+        const current = mint();
+        if (!current) return;
+        const token = await prices.token(current);
+        if (token.marketCap != null) ctx.db.setSetting("last_mcap", String(token.marketCap));
+        if (token.marketCap != null && token.marketCap >= Number(active.target_mcap)) await beginDraw(active);
+        return;
+      }
+      if (active.ends_at <= Date.now()) await beginDraw(active);
     } finally {
       lotteryBusy = false;
     }
@@ -1076,12 +1142,19 @@ export function createEngine(ctx) {
     const entrants = lotteryEntrants(lot);
     const tickets = entrants.reduce((sum, row) => sum + row.tickets, 0);
     const dq = ctx.db.lotteryWallets(lot.id, "disqualified").length;
-    const left = lot.status === "drawing" ? "Drawing now" : formatDuration(lot.ends_at - Date.now());
+    const target = Number(lot.target_mcap);
+    const last = Number(ctx.db.getSetting("last_mcap"));
+    const clock =
+      lot.status === "drawing"
+        ? "Drawing now"
+        : target > 0
+          ? `Target ${formatUsd(target)} market cap${last > 0 ? ` · now ${formatUsd(last)}` : ""}`
+          : formatDuration(lot.ends_at - Date.now());
     return [
       "<b>Trench Lottery</b>",
       `Prize: ${escapeHtml(lot.prize_text)}`,
       `Ticket: $${escapeHtml(String(lot.ticket_usd))}`,
-      `Time: ${left}`,
+      target > 0 ? `Ends: ${clock}` : `Time: ${clock}`,
       `Wallets: ${entrants.length}`,
       `Tickets: ${tickets}`,
       `Burned: ${dq}`,

@@ -53,6 +53,56 @@ export function createChain(config, log) {
       if (decimals == null) return null;
       return { decimals: Number(decimals) };
     },
+    async walletHoldings(owner) {
+      let result = null;
+      try {
+        result = await rpc("searchAssets", {
+          ownerAddress: owner,
+          tokenType: "fungible",
+          page: 1,
+          limit: 1000,
+          displayOptions: { showNativeBalance: true },
+        });
+      } catch (err) {
+        log.warn("searchAssets failed; trying owner assets", { err });
+        result = await rpc("getAssetsByOwner", {
+          ownerAddress: owner,
+          page: 1,
+          limit: 1000,
+          displayOptions: { showFungible: true, showNativeBalance: true },
+        });
+      }
+      const rows = [];
+      const native = result?.nativeBalance;
+      if (native?.lamports) {
+        const ui = Number(native.lamports) / 1e9;
+        const priced = native.total_price != null ? Number(native.total_price) : null;
+        rows.push({
+          symbol: "SOL",
+          mint: "So11111111111111111111111111111111111111112",
+          ui,
+          usd: Number.isFinite(priced) ? priced : null,
+        });
+      }
+      for (const item of result?.items || []) {
+        const info = item.token_info || {};
+        const price = info.price_info || {};
+        const decimals = Number(info.decimals ?? 0);
+        const raw = info.balance != null ? Number(info.balance) : 0;
+        const ui = Number.isFinite(raw) && decimals >= 0 ? raw / 10 ** decimals : 0;
+        let usd = price.total_price != null ? Number(price.total_price) : null;
+        if (!(usd > 0) && price.price_per_token && ui > 0) usd = Number(price.price_per_token) * ui;
+        const symbol = String(item.content?.metadata?.symbol || info.symbol || "").trim().slice(0, 16);
+        if (!symbol && !(usd > 0) && !(ui > 0)) continue;
+        rows.push({
+          symbol: symbol || "TOKEN",
+          mint: item.id || "",
+          ui,
+          usd: Number.isFinite(usd) ? usd : null,
+        });
+      }
+      return rows;
+    },
     async balanceRaw(wallet, mint) {
       const result = await rpc("getTokenAccountsByOwner", [
         wallet,

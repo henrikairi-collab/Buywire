@@ -6,7 +6,7 @@ export function createPrices(log) {
   async function lookup(mint) {
     const hit = cache.get(mint);
     if (hit && Date.now() - hit.at < 12_000) return hit;
-    const next = { at: Date.now(), usd: null, symbol: null, decimals: null };
+    const next = { at: Date.now(), usd: null, symbol: null, decimals: null, marketCap: null };
     try {
       const response = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${mint}`, {
         signal: AbortSignal.timeout(8_000),
@@ -20,12 +20,17 @@ export function createPrices(log) {
         const token =
           pair?.baseToken?.address === mint ? pair.baseToken : pair?.quoteToken?.address === mint ? pair.quoteToken : pair?.baseToken;
         if (token?.symbol && token.address === mint) next.symbol = token.symbol;
+        if (pair?.baseToken?.address === mint) {
+          const cap = Number(pair.marketCap) || Number(pair.fdv) || null;
+          if (cap > 0) next.marketCap = cap;
+        }
       }
     } catch (err) {
       log.warn("price lookup failed", { mint, err });
     }
     if (next.usd == null && hit?.usd != null) next.usd = hit.usd;
     if (!next.symbol && hit?.symbol) next.symbol = hit.symbol;
+    if (next.marketCap == null && hit?.marketCap != null) next.marketCap = hit.marketCap;
     cache.set(mint, next);
     return next;
   }
